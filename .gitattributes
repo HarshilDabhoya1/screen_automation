@@ -1,0 +1,5 @@
+# Normalize line endings: store as LF, checkout as LF on Linux
+* text=auto eol=lf
+*.c text eol=lf
+*.h text eol=lf
+Makefile text eol=lf

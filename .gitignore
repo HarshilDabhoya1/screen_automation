@@ -1,0 +1,7 @@
+# Build artifacts
+wayland-proxy/wayland-proxy
+wayland-proxy/src/*.o
+
+# Future phases
+at-spi2-reader/at-spi2-reader
+at-spi2-reader/src/*.o
