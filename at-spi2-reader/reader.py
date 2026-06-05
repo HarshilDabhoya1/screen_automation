@@ -1,7 +1,7 @@
 """
-reader.py — Phase 2 main entry point
+reader.py — Phase 2 + 3 main entry point
 
-Runs two concurrent tasks:
+Runs three concurrent tasks:
 
   1. PROXY READER   — reads JSON lines from the Phase 1 Wayland proxy
                       on a background thread and feeds them into the
@@ -10,6 +10,11 @@ Runs two concurrent tasks:
   2. ATSPI WATCHER  — subscribes to AT-SPI2 events for new/changed
                       windows, serialises their accessibility trees,
                       and feeds the result into the Correlator.
+
+  3. FALLBACK OCR   — for any window whose AT-SPI2 tree is absent or
+                      sparse (< 3 actionable nodes), captures a
+                      screenshot via GNOME D-Bus and runs Tesseract OCR
+                      to produce a pseudo-tree in the same format.
 
 Every time a window's state changes (new a11y tree, geometry update,
 new commit) the unified CorrelatedWindow dict is emitted to stdout as
@@ -31,7 +36,8 @@ Usage
   ./wayland-proxy gtk4-demo | python3 reader.py | jq .
 
 Install deps on GNOME:
-  sudo apt install python3-pyatspi   # or: pip install pyatspi
+  sudo apt install python3-pyatspi python3-dbus tesseract-ocr tesseract-ocr-eng
+  pip install pytesseract Pillow
 """
 
 import argparse
@@ -45,6 +51,7 @@ import pyatspi
 
 from tree_walker  import serialize_app
 from correlator   import Correlator
+from fallback     import FallbackOrchestrator
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 
@@ -67,8 +74,9 @@ def emit(event: str, payload: dict) -> None:
 
 # ── Shared correlator (thread-safe via GIL for simple dict ops) ──────────────
 
-_correlator = Correlator()
-_corr_lock  = threading.Lock()
+_correlator  = Correlator()
+_corr_lock   = threading.Lock()
+_fallback    = FallbackOrchestrator()
 
 
 # ── Thread 1: Proxy log reader ────────────────────────────────────────────────
@@ -165,6 +173,22 @@ def _on_window_event(event: pyatspi.Event) -> None:
         with _corr_lock:
             cw = _correlator.attach_atspi(app_data)
             if cw:
+                # Phase 3: if the a11y tree is sparse, try OCR fallback
+                if _fallback.needs_fallback(cw.a11y_tree):
+                    ocr_tree = _fallback.maybe_run(
+                        surface_id = cw.surface_id,
+                        a11y_tree  = cw.a11y_tree,
+                        app_acc    = app_acc,
+                        win_w      = cw.width,
+                        win_h      = cw.height,
+                    )
+                    if ocr_tree is not None:
+                        cw.a11y_tree = ocr_tree
+                        emit("ocr_fallback_used", {
+                            "surface_id": cw.surface_id,
+                            "app_name":   cw.app_name,
+                            "nodes":      len(ocr_tree.get("children", [])),
+                        })
                 _emit_correlated(cw)
 
     except Exception as e:
@@ -226,6 +250,25 @@ def do_initial_snapshot() -> None:
                 with _corr_lock:
                     cw = _correlator.attach_atspi(app_data)
                     if cw:
+                        if _fallback.needs_fallback(cw.a11y_tree):
+                            try:
+                                app_acc = pyatspi.getDesktop(0).getChildAtIndex(i)
+                            except Exception:
+                                app_acc = None
+                            ocr_tree = _fallback.maybe_run(
+                                surface_id = cw.surface_id,
+                                a11y_tree  = cw.a11y_tree,
+                                app_acc    = app_acc,
+                                win_w      = cw.width,
+                                win_h      = cw.height,
+                            )
+                            if ocr_tree is not None:
+                                cw.a11y_tree = ocr_tree
+                                emit("ocr_fallback_used", {
+                                    "surface_id": cw.surface_id,
+                                    "app_name":   cw.app_name,
+                                    "nodes":      len(ocr_tree.get("children", [])),
+                                })
                         _emit_correlated(cw)
 
             except Exception as e:
